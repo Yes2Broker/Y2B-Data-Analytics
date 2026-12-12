@@ -83,21 +83,6 @@ const DB_TABLES = {
     }
   },
 
-  // CRM "Activity Report" export — upload as-is. Rows without a mobile number are
-  // skipped by the server; notes are tidied up by the dashboard when shown.
-  hot_leads: {
-    label: 'Hot Leads (Activity Report)',
-    icon: 'flame',
-    color: 'red',
-    columns: ['Name','Mobile No.','Activity Title','Activity Details','Locations','User','Created Date'],
-    required: ['Activity Details','Created Date'],
-    sampleRow: {
-      'Name': 'Rahul Sharma', 'Mobile No.': '9876543210', 'Activity Title': 'Changed Property Status',
-      'Activity Details': 'Buy: Flat, 3 BHK (Hot), Description: client will probably convert on 30th june',
-      'Locations': 'Motera', 'User': 'Prateek Malhotra', 'Created Date': '19/11/2026 04:29:54 PM'
-    }
-  },
-
   // Team-maintained Hot & Warm client list. Each upload REPLACES the whole list.
   hot_warm_clients: {
     label: 'Hot & Warm Clients',
@@ -628,17 +613,6 @@ function dbShowPreview(headers, rows) {
   }
   if (t.replaceOnUpload) warnings.push(`<b>This upload replaces the whole current list</b> (${rows.length} rows). Clients not in this file will be removed from the dashboard.`);
 
-  // Activity Report: the CRM can silently drop date ranges from long exports —
-  // show what this file really covers so missing periods are caught before upload.
-  if (dbCurrentTable === 'hot_leads' && typeof getActivityCoverage === 'function') {
-    const cov = getActivityCoverage(rows);
-    if (cov) {
-      warnings.push(`This file covers <b>${fmtDay(cov.first)} → ${fmtDay(cov.last)}</b>. Check this matches the From/To dates you picked in the CRM.`);
-      cov.gaps.forEach(([a, b]) => warnings.push(`No rows between <b>${fmtDay(a)}</b> and <b>${fmtDay(b)}</b> — the CRM probably left this period out. Export it separately (month by month) and upload it too.`));
-      if (cov.staleDays > 3) warnings.push(`Latest row is ${cov.staleDays} days old. If you selected up to today, the CRM cut the export short — export the remaining dates separately.`);
-    }
-  }
-
   // Row-level required checks
   const rowErrors = [];
   rows.forEach((row, i) => {
@@ -750,7 +724,7 @@ async function dbInsert() {
 
   const BATCH = 500;
   const total = dbParsedRows.length;
-  let added = 0, dupes = 0, skipped = 0;
+  let added = 0, dupes = 0;
 
   try {
     for (let i = 0; i < total; i += BATCH) {
@@ -768,7 +742,6 @@ async function dbInsert() {
       if (d.ok) {
         added   += (d.inserted ?? batch.length);
         dupes   += (d.duplicates || 0);
-        skipped += (d.skipped || 0);
       }
 
       if (!d.ok) {
@@ -789,8 +762,7 @@ async function dbInsert() {
 
     progressFill.style.width  = '100%';
     const isHW = dbCurrentTable === 'hot_warm_clients';
-    const extra = [dupes ? (isHW ? `${dupes.toLocaleString()} repeated contact number(s) — kept the latest` : `${dupes.toLocaleString()} already uploaded (skipped)`) : '',
-                   skipped ? `${skipped.toLocaleString()} without mobile (skipped)` : ''].filter(Boolean).join(', ');
+    const extra = dupes ? `${dupes.toLocaleString()} repeated contact number(s) — kept the latest` : '';
     progressLabel.textContent = isHW
       ? `Done! The Hot & Warm list now has ${added.toLocaleString()} clients${extra ? ' — ' + extra : ''}.`
       : `Done! ${added.toLocaleString()} new rows inserted${extra ? ' — ' + extra : ''}.`;

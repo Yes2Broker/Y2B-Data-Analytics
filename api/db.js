@@ -12,7 +12,6 @@ const ALLOWED = {
   master_data:      ['GET'],
   site_visit:       ['GET'],
   convertion:       ['GET'],
-  hot_leads:        ['GET'],
   hot_warm_clients: ['GET'],
   companies:        ['GET', 'POST', 'PATCH', 'DELETE'],
   company_projects: ['GET', 'POST', 'DELETE'],

@@ -24,7 +24,6 @@ const Y2B_ID    = 'y2b';
 let masterCache    = [];
 let visitsCache    = [];
 let convertedCache = [];
-let hotCache       = [];   // hot_leads table (CRM Activity Report) — no longer used on Home
 let hwCache        = [];   // hot_warm_clients table (ePanel Hot & Warm export) — source of Hot/Warm
 let companies      = [];
 let visitSourceConfig = {};   // normName(user) -> 'site_visit' | 'master_data' (overrides)
@@ -676,21 +675,19 @@ async function loadAll(){
     const test=await sbFetch('master_data','select=id&limit=1');
     if(!Array.isArray(test))throw new Error('Unexpected response — check API key');
     // Load all tables at the same time; the optional ones fail softly with a message.
-    const prog={leads:0,visits:0,conversions:0,activity:0};
-    const showProg=()=>updateLoadText(`Loading… ${prog.leads.toLocaleString()} leads · ${prog.visits.toLocaleString()} visits · ${prog.activity.toLocaleString()} activity rows`);
+    const prog={leads:0,visits:0,conversions:0};
+    const showProg=()=>updateLoadText(`Loading… ${prog.leads.toLocaleString()} leads · ${prog.visits.toLocaleString()} visits`);
     showProg();
     const soft=(p,label,fallback)=>p.catch(e=>{console.error(label+' load failed:',e);showToast(`Could not load ${label}: ${e.message}`,'error');return fallback;});
     const hwP=soft(sbFetchAll('hot_warm_clients','*',''),'Hot & Warm clients',[]);
-    const [mRows,vRows,cRows,hRows]=await Promise.all([
+    const [mRows,vRows,cRows]=await Promise.all([
       sbFetchAll('master_data','*','',n=>{prog.leads=n;showProg();}),
       soft(sbFetchAll('site_visit','*','',n=>{prog.visits=n;showProg();}),'Site Visits',[]),
       soft(sbFetchAll('convertion','*','',n=>{prog.conversions=n;showProg();}),'Conversions',[]),
-      soft(sbFetchAll('hot_leads','*','',n=>{prog.activity=n;showProg();}),'Hot Leads activity data',[]),
     ]);
     masterCache=mRows.map(normaliseRow);
     visitsCache=vRows.map(normaliseVisitRow);
     convertedCache=cRows.map(normaliseRow);
-    hotCache=hRows;
     hwCache=await hwP;
     companies     =await loadCompanies();
     visitSourceConfig = await loadVisitSourceConfig();
@@ -715,7 +712,7 @@ async function loadAll(){
   }catch(err){showError(err.message);console.error(err);}
   finally{document.getElementById('refreshBtn')?.classList.remove('refreshing');}
 }
-async function loadData(){_properNouns=null;hwCache=[];masterCache=[];visitsCache=[];convertedCache=[];hotCache=[];companies=[];invalidate();invalidateMobileIndex();await loadAll();}
+async function loadData(){hwCache=[];masterCache=[];visitsCache=[];convertedCache=[];companies=[];invalidate();invalidateMobileIndex();await loadAll();}
 function updateLoadText(m){const el=document.querySelector('.load-text');if(el)el.textContent=m;}
 
 // ── COMPANY CRUD ──────────────────────────────────────────────
@@ -1378,236 +1375,8 @@ function getMetrics(d){
   return{totalLeads,totalCalls,visitsDone,revisits,converted,inactive,warm,hot,active:active.length,visitRate,closureRate,revisitRate};
 }
 
-// ── HOT LEADS (hot_leads table = CRM Activity Report) ─────────
-// Each upload row is one status change. A client counts as Hot only if their
-// LATEST status change (by Created Date, per mobile) is Hot. A hot client whose
-// mobile appears in the conversion table is shown as Closed.
-const HOT_DETAILS_RE=/^\s*([^:]*):\s*([^,]*),\s*(.*?)\s*\(([^)]*)\)\s*,\s*Description:\s*([\s\S]*)$/;
-function parseHotDetails(s){
-  const m=HOT_DETAILS_RE.exec(String(s||''));
-  if(!m)return{propertyFor:'',property:'',bhk:'',status:'',description:''};
-  return{propertyFor:m[1].trim(),property:m[2].trim(),bhk:m[3].trim(),status:m[4].trim(),description:m[5].trim()};
-}
-// Full timestamp for "DD/MM/YYYY hh:mm:ss AM" (parseDate drops the time)
-function parseDateTime(s){
-  const d=parseDate(s);if(!d)return null;
-  const m=/(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AP]M)?/i.exec(String(s));
-  if(m){let h=+m[1];const ap=(m[4]||'').toUpperCase();if(ap==='PM'&&h<12)h+=12;if(ap==='AM'&&h===12)h=0;d.setHours(h,+m[2],+(m[3]||0));}
-  return d;
-}
-// ── NOTE CLEANUP (free, no AI) ────────────────────────────────
-// Tidies the employee's free-text note for display: spelling fixes for words
-// common in our CRM notes, frequent grammar slips, real-estate formatting,
-// proper capitalisation of projects/areas (taken from our own data), and
-// sentence punctuation. The original text is never changed in the database.
-const NOTE_SPELLING={
-  prefernce:'preference',preferance:'preference',prefrence:'preference',
-  requirment:'requirement',requirmnet:'requirement',
-  intrested:'interested',intersted:'interested',interseted:'interested',intrest:'interest',
-  bunglow:'bungalow',bunglows:'bungalows',banglow:'bungalow',
-  willl:'will',wil:'will',tommorow:'tomorrow',tomorow:'tomorrow',tmrw:'tomorrow',tmr:'tomorrow',
-  recieved:'received',recieve:'receive',definately:'definitely',
-  propety:'property',proprty:'property',propery:'property',
-  vist:'visit',visted:'visited',sitevisit:'site visit',
-  famliy:'family',familly:'family',freind:'friend',budjet:'budget',buget:'budget',
-  loaction:'location',locaton:'location',availble:'available',avilable:'available',
-  posession:'possession',possesion:'possession',posesion:'possession',
-  pluss:'plus',panthouse:'penthouse',penthous:'penthouse',
-  confrim:'confirm',confirmd:'confirmed',discus:'discuss',dicussion:'discussion',
-  becuase:'because',becasue:'because',bcz:'because',bcoz:'because',coz:'because',
-  abt:'about',pls:'please',plz:'please',ur:'your',wth:'with',
-  msg:'message',govt:'government',walkin:'walk-in',setelite:'satellite',sattelite:'satellite',satelite:'satellite',
-  orrisa:'Orissa',saphire:'sapphire',
-};
-const NOTE_PHRASES=[
-  [/\b(client|customer)\s+(like|want|need|prefer|say|ask)\b/gi,(m,w,v)=>`${w} ${v}s`],
-  [/\b(client|customer)\s+(is\s+)?confuse\b/gi,'$1 is confused'],
-  [/\b(he|she|they)\s+let\s+me\s+know\b/gi,'$1 will let me know'],
-  [/\bint in\b/gi,'interested in'],
-  [/\bmake\s+call\s*:?\s*-?\s*(?=\d)/gi,'Make call on '],
-  [/\bcnr\b\s*:?\s*-?\s*(?=\d)/gi,'Call not received on '],[/\bcnr\b/gi,'call not received'],
-  [/\b(requirement|budget|area|location|possession)\s*[-:]\s*/gi,(m,w)=>w[0].toUpperCase()+w.slice(1).toLowerCase()+': '],
-  [/^walking$/i,'walk-in'],
-  [/\bre\s+visit\b/gi,'revisit'],
-  [/\bnot\s+pick(ing)?\s+(up\s+)?(the\s+)?call\b/gi,'not picking up the call'],
-  [/\bready\s+to\s+move\s+in\b/gi,'ready-to-move-in'],
-  [/\bpre\s*lease(d)?\b/gi,'pre-lease$1'],
-  [/\s*@\s*/g,' at '],
-  [/\b([A-Z])block\b/gi,(m,l)=>`${l.toUpperCase()} Block`],
-  [/\b([A-Z])\s*-?\s*(\d{3,4})\b/g,'$1-$2'],
-  [/(\d)\s*bhk\b/gi,'$1 BHK'],[/\bbhk\b/gi,'BHK'],
-  [/(\d)\s*(cr|crore)\b/gi,'$1 Cr'],[/(\d)\s*(l|lac|lakh|lakhs)\b/gi,'$1 L'],
-  [/\bsq\.?\s*(ft|feet)\b\.?/gi,'sq ft'],[/\bsq\.?\s*(yd|yrd|yrds|yard|yards)\b\.?/gi,'sq yd'],
-  [/(\d)\.\s+(sq (ft|yd))/gi,'$1 $2'],
-  [/(\d),(\d)\s*Cr\b/g,'$1.$2 Cr'],
-  [/(\d)\s*-\s*(\d)\s+time\b/gi,'$1-$2 times'],
-  [/(\d)([A-Z][a-z])/g,'$1 $2'],
-  [/:\s*-\s*(?=\d)/g,': '],
-  [/\s+\/\s*(?=[A-Za-z])/g,'. '],
-  [/\(\s+/g,'('],[/\s+\)/g,')'],
-  [/\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/gi,w=>w[0].toUpperCase()+w.slice(1).toLowerCase()],
-  [/\bnew\s+c\s*\.?\s*g\.?\s+road\b/gi,'New CG Road'],[/\bc\s*\.?\s*g\.?\s+road\b/gi,'CG Road'],[/\bs\s*\.?\s*g\.?\s+(highway|road)\b/gi,(m,w)=>'SG '+w[0].toUpperCase()+w.slice(1).toLowerCase()],
-  [/\b(pdpu|gift city|sbi|hdfc|icici|emi|nri|rera)\b/gi,w=>w.toUpperCase().replace('GIFT CITY','GIFT City')],
-  [/\b(\d{1,2})(st|nd|rd|th)\s+([a-z]+)/gi,(m,d,s,mo)=>{const M=['january','february','march','april','may','june','july','august','september','october','november','december'];const i=M.findIndex(x=>x.startsWith(mo.toLowerCase())&&mo.length>=3);return i<0?m:`${d}${s.toLowerCase()} ${M[i][0].toUpperCase()+M[i].slice(1)}`;}],
-];
-let _properNouns=null,_properKey='';
-function getProperNouns(){
-  const key=masterCache.length+':'+hotCache.length;
-  if(_properNouns&&_properKey===key)return _properNouns;
-  const map={};
-  const add=v=>{v=normaliseValue(v);if(!v||v.length<3||/^\d/.test(v))return;const k=v.toLowerCase();
-    if(!map[k])map[k]=(v===v.toUpperCase()||v===v.toLowerCase())?titleCase(v):v;};
-  masterCache.forEach(r=>{add(r['Project Name']);add(r['Property Location']);});
-  hotCache.forEach(r=>add(r['Locations']));
-  visitsCache.forEach(r=>{add(r['Location']);splitProjects(r['Visited Project']).forEach(add);});
-  ['Ahmedabad','Gandhinagar','Gujarat','Mumbai','Pune','Vadodara','Surat','Motera','Chandkheda','Koteshwar','Zundal',
-   'Raysan','Kudasan','Sargasan','Sabarmati','Satellite','Vastrapur','Bopal','South Bopal','Gota','Thaltej','Prahlad Nagar',
-   'Bodakdev','Vaishnodevi','Tragad','Naroda','Nikol','Maninagar','Navrangpura','Science City','Shela','Shilaj',
-   'Diwali','Navratri','Uttarayan','Holi','Dussehra','Janmashtami','Ganesh Chaturthi'].forEach(add);
-  // longest first so "Savya Sky 2" wins over "Savya Sky"
-  _properNouns=Object.keys(map).sort((a,b)=>b.length-a.length).map(k=>[new RegExp('\\b'+k.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'\\b','gi'),map[k]]);
-  _properKey=key;return _properNouns;
-}
-function tidyNote(t){
-  t=String(t||'').replace(/^"+|"+$/g,'')
-    .replace(/\s*[\r\n]+\s*/g,(m,off,str)=>/[.!?,;:]$/.test(str.slice(0,off).trimEnd())?' ':'. ')  // line breaks -> sentence breaks
-    .replace(/\s+/g,' ').trim();
-  if(!t||/^[.\-:,\s]*$/.test(t))return'';
-  // spelling (whole words, keep a leading capital)
-  t=t.replace(/\b[A-Za-z]+\b/g,w=>{const f=NOTE_SPELLING[w.toLowerCase()];if(!f)return w;return /^[A-Z]/.test(w)?f[0].toUpperCase()+f.slice(1):f;});
-  NOTE_PHRASES.forEach(([re,to])=>{t=t.replace(re,to);});
-  getProperNouns().forEach(([re,to])=>{t=t.replace(re,to);});
-  t=t.replace(/\bi\b/g,'I')
-     .replace(/\s+([.,!?;:])/g,'$1')                 // no space before punctuation
-     .replace(/([,;!?])(?=[^\s\d])/g,'$1 ')           // space after , ; ! ?
-     .replace(/\.(?=[A-Za-z]{2})/g,'. ')             // "done.client" -> "done. client"
-     .replace(/\.{2,}/g,'.').replace(/\s{2,}/g,' ').trim();
-  t=t.replace(/(^|[.!?]\s+)([a-z])/g,(_,p,c)=>p+c.toUpperCase());  // sentence case
-  // drop repeated sentences (CRM auto-notes often repeat "Make call on …")
-  const seen=new Set();
-  t=t.split(/(?<=[.!?])\s+/).filter(x=>{const k=x.toLowerCase().replace(/[.!?:\s]+$/,'');if(seen.has(k))return false;seen.add(k);return true;}).join(' ');
-  t=t.replace(/\s*[:;,\-–]+\s*(?=[.!?]?$)/,'').trim();          // "Not received:" -> "Not received"
-  if(!t)return'';
-  return /[.!?]$/.test(t)?t:t+'.';
-}
-// Hot list — two sources, each used for what it is reliable at:
-//  • master_data "Status Name" = the CRM's CURRENT status of every lead (a full
-//    snapshot on each upload). This decides WHO is hot.
-//  • hot_leads (Activity Report) = history of status changes. It adds the note,
-//    when the lead was marked Hot and by whom. The CRM's activity export can
-//    silently drop date ranges, so it is never trusted to decide current status
-//    for a lead that master_data knows about.
-//  • A client found only in the Activity Report (not in master_data) counts as hot
-//    when their latest status change is Hot.
-const HOT_STATUSES=['Hot','Warm'];   // statuses shown in the Hot & Warm list (Hot first)
-function getHotLeads(){
-  // latest change, and latest change INTO each status (Hot / Warm), per mobile
-  const latest={},lastIn={Hot:{},Warm:{}};
-  hotCache.forEach((r,i)=>{
-    const mob=normMobile(r['Mobile No.']);if(!mob)return;
-    const t=(parseDateTime(r['Created Date'])||new Date(0)).getTime();
-    const d=parseHotDetails(r['Activity Details']);
-    const rec={r,t,i,d};
-    const cur=latest[mob];
-    if(!cur||t>cur.t||(t===cur.t&&i>cur.i))latest[mob]=rec;
-    const st=canon(d.status);
-    if(lastIn[st]){const h=lastIn[st][mob];if(!h||t>h.t||(t===h.t&&i>h.i))lastIn[st][mob]=rec;}
-  });
-  const allLeadByMob={};masterCache.forEach(r=>{const m=normMobile(r['Mobile No.']);if(m&&!allLeadByMob[m])allLeadByMob[m]=r;});
-  const companyLeadByMob={};getCompanyLeads().forEach(r=>{const m=normMobile(r['Mobile No.']);if(m&&!companyLeadByMob[m])companyLeadByMob[m]=r;});
-  const convByMob={};getCompanyConverted().forEach(r=>{const m=normMobile(r['Mobile No.']);if(m)convByMob[m]=r;});
-
-  // candidates: master_data Hot leads (company-scoped) + activity-only hot clients
-  const cand=new Map();
-  // every lead row counts (a client can have several projects): Hot beats Warm, then newest row
-  getCompanyLeads().forEach(lead=>{
-    const st=lead['Status Name'];if(!HOT_STATUSES.includes(st))return;
-    const m=normMobile(lead['Mobile No.']);if(!m)return;
-    const cur=cand.get(m);
-    const better=!cur||HOT_STATUSES.indexOf(st)<HOT_STATUSES.indexOf(cur.status)||
-      (st===cur.status&&(parseDateTime(lead['Created Date'])||0)>(parseDateTime(cur.lead['Created Date'])||0));
-    if(better)cand.set(m,{lead,source:'crm',status:st});
-  });
-  if(activeCompany===Y2B_ID){
-    Object.entries(latest).forEach(([m,rec])=>{
-      const st=canon(rec.d.status);
-      if(!allLeadByMob[m]&&HOT_STATUSES.includes(st))cand.set(m,{lead:null,source:'activity',status:st});
-    });
-  }
-
-  const ownerSet=fOwners.size?new Set([...fOwners].map(normName)):null;
-  const now=Date.now(),out=[];
-  cand.forEach(({lead,source,status},mob)=>{
-    const h=lastIn[status][mob];                 // may be missing (CRM export gap)
-    const by=h?normName(h.r['User']):normName(lead?.['Owner Name']);
-    const owner=lead?normName(lead['Owner Name']):by;
-    if(ownerSet&&!ownerSet.has(by)&&!ownerSet.has(owner))return;
-    if(fSources.size&&!(lead&&fSources.has(lead['Source Name'])))return;
-    if(fFrom||fTo){
-      const dt=h?parseDate(h.r['Created Date']):parseDate(lead?.['Created Date']);if(!dt)return;
-      if(fFrom&&dt<new Date(fFrom+'T00:00:00'))return;
-      if(fTo&&dt>new Date(fTo+'T23:59:59'))return;
-    }
-    const d=h?h.d:{bhk:'',property:'',propertyFor:'',description:''};
-    const leadName=lead?`${lead['FirstName']||''} ${lead['LastName']||''}`.trim():'';
-    const conv=convByMob[mob];
-    out.push({
-      mobile:mob, source, status,
-      name:normaliseValue(h?.r['Name'])||leadName||'—', by,
-      requirement:[d.bhk,d.property].filter(Boolean).join(' ')||[lead?.['Property Type'],lead?.['Property']].filter(Boolean).join(' ')||d.propertyFor||'—',
-      location:normaliseValue(h?.r['Locations'])||lead?.['Property Location']||'',
-      project:lead?.['Project Name']||'',
-      ...(()=>{                                  // Hot note, else latest call note from the CRM
-        const n=tidyNote(d.description);if(n||!lead)return{note:n,noteSource:n?'hot':''};
-        const calls=[1,2,3].map(k=>{const o=['1st','2nd','3rd'][k-1];const ds=lead[`Latest ${o} Call Date`];return{t:normaliseValue(lead[`Latest ${o} Call Details`]),d:parseDateTime(ds),ds};})
-          .filter(c=>c.t&&!/^[.\-:,\s]*$/.test(c.t)).sort((a,b)=>(b.d||0)-(a.d||0));
-        return calls.length?{note:tidyNote(calls[0].t),noteSource:'call',noteDate:calls[0].ds}:{note:'',noteSource:''};
-      })(),
-      hasHistory:!!h,
-      markedAt:h?h.r['Created Date']:'', t:h?h.t:0,
-      days:h&&h.t?Math.max(0,Math.floor((now-h.t)/86400000)):null,
-      closed:!!conv, closedOn:conv?(conv['Converted Date']||''):'', closedBy:conv?(conv['Owner Name']||''):''
-    });
-  });
-  // Hot first, then Warm; newest first within each
-  return out.sort((a,b)=>HOT_STATUSES.indexOf(a.status)-HOT_STATUSES.indexOf(b.status)||b.t-a.t);
-}
-// Which dates the uploaded Activity Report actually covers. The CRM can drop
-// whole periods from long exports, so report any gap of 7+ days with no rows.
-function getActivityCoverage(rows){
-  rows=rows||hotCache;
-  const days=[...new Set(rows.map(r=>{const d=parseDate(r['Created Date']);return d?d.getTime():null;}).filter(Boolean))].sort((a,b)=>a-b);
-  if(!days.length)return null;
-  const DAY=86400000,gaps=[];
-  // Known holiday breaks with no CRM activity — not reported as missing data
-  const IGNORED_GAPS=[['2026-11-07','2026-11-13']];   // Diwali 2026
-  const ignored=([a,b])=>IGNORED_GAPS.some(([f,t])=>a>=new Date(f+'T00:00:00').getTime()&&b<=new Date(t+'T00:00:00').getTime());
-  for(let i=1;i<days.length;i++)if(days[i]-days[i-1]>7*DAY){const g=[days[i-1]+DAY,days[i]-DAY];if(!ignored(g))gaps.push(g);}
-  const today=new Date();today.setHours(0,0,0,0);
-  const staleDays=Math.round((today-days[days.length-1])/DAY);
-  return{first:days[0],last:days[days.length-1],gaps,staleDays};
-}
-function fmtDay(t){return new Date(t).toLocaleDateString('en-IN',{day:'numeric',month:'short',year:'numeric'});}
-function activityCoverageWarning(){
-  const c=getActivityCoverage();if(!c)return'';
-  const parts=c.gaps.map(([a,b])=>`${fmtDay(a)} – ${fmtDay(b)}`);
-  if(c.staleDays>3)parts.push(`after ${fmtDay(c.last)}`);
-  if(!parts.length)return'';
-  return`<div class="hm-cov-warn"><i data-lucide="alert-triangle" style="width:13px;height:13px;flex-shrink:0"></i><span>Activity Report has no data for <b>${parts.join(', ')}</b>. Hot leads still come from the CRM status, but their notes and dates may be missing. Export those dates from the CRM in monthly parts and upload them in Admin.</span></div>`;
-}
-function drillHotLeads(which){
-  const all=getHotLeads();
-  const list=which==='closed'?all.filter(h=>h.closed):which==='open'?all.filter(h=>!h.closed):all;
-  const rows=list.map(h=>[escHtml(h.name),badge(h.status),`<span class="mono">${escHtml(h.mobile)}</span>`,escHtml(h.requirement),escHtml(h.location||'—'),
-    escHtml(h.by),h.markedAt?`<span class="mono">${fmtDate(h.markedAt)}</span>`:'—',h.days==null?'—':h.days,
-    `<span class="note-cell">${h.noteSource==='call'?`<b>Last call${h.noteDate?' ('+fmtDate(h.noteDate)+')':''}:</b> `:''}${escHtml(h.note||'—')}</span>`,
-    h.closed?`<span class="badge b-green">Closed ${fmtDate(h.closedOn)}</span>`:'<span class="badge b-red">Open</span>']);
-  const title=which==='closed'?'Hot & Warm Leads — Closed':which==='open'?'Hot & Warm Leads — Open':'Hot & Warm Leads';
-  showDrill(`${title} (${list.length})`,rows,['Client','Hot / Warm','Mobile','Requirement','Location','Marked By','Marked On','Days in Status','Note','Status']);
-}
-
 // ── HOT & WARM CLIENTS (uploaded ePanel export = the only source) ─
-// Not linked to master_data or the Activity Report. Each upload replaces the list.
+// Not linked to master_data. Each upload replaces the list.
 // Status (case-insensitive): Active = open · Won/Booked = booked ·
 // Lost/Not interested = not interested · anything else = treated as open.
 function hwState(raw){

@@ -5,7 +5,10 @@
 
 const { isAuthed } = require('./_auth');
 
-const ALLOWED_TABLES = ['master_data', 'convertion', 'site_visit', 'hot_leads'];
+const ALLOWED_TABLES = ['master_data', 'convertion', 'site_visit', 'hot_leads', 'hot_warm_clients'];
+
+// Tables whose upload is the complete current list: each upload replaces all rows.
+const REPLACE_ON_UPLOAD = ['hot_warm_clients'];
 
 const TABLE_COLUMNS = {
   master_data: [
@@ -33,6 +36,11 @@ const TABLE_COLUMNS = {
   // CRM "Activity Report" export (notes are tidied up in the dashboard when shown)
   hot_leads: [
     'Name','Mobile No.','Activity Title','Activity Details','Locations','User','Created Date'
+  ],
+  // Hot & Warm client list maintained by the team (replaces the whole table on upload)
+  hot_warm_clients: [
+    'Employee','Type','Customer','Contact','Project','Expected closure','Remarks','Status',
+    'Added','Booked / not interested on'
   ]
 };
 
@@ -40,7 +48,8 @@ const REQUIRED_COLUMNS = {
   master_data: ['FirstName','Mobile No.','Property For','Status Name','Source Name','Owner Name','Created Date'],
   convertion:  ['FirstName','Mobile No.','Project Name','Property For','Property','Property Type','Property Location','Status Name','Converted Date','Source Name','Owner Name','Created Date'],
   site_visit:  ['Date','Visit Done By','CustomerName','Mobile No.','Location','Visited Project','Source'],
-  hot_leads:   ['Activity Details','Created Date']
+  hot_leads:   ['Activity Details','Created Date'],
+  hot_warm_clients: ['Employee','Type','Customer','Contact']
 };
 
 const BATCH_SIZE = 500;
@@ -146,6 +155,29 @@ module.exports = async function handler(req, res) {
       return clean;
     });
 
+    // Hot & Warm list: one row per client, matched on the Contact number (last 10 digits).
+    // If a number appears twice, keep the row added most recently (later row wins a tie).
+    let contactDupes = 0;
+    if (table === 'hot_warm_clients') {
+      const byContact = new Map();
+      cleanRows.forEach(r => {
+        const key = String(r['Contact'] || '').replace(/\D/g, '').slice(-10);
+        const prev = byContact.get(key);
+        if (prev) contactDupes++;
+        if (!prev || String(r['Added'] || '') >= String(prev['Added'] || '')) byContact.set(key, r);
+      });
+      cleanRows.length = 0; cleanRows.push(...byContact.values());
+    }
+
+    // Full-list tables: validation passed, so clear the old list before inserting the new one
+    if (req.body.replace && REPLACE_ON_UPLOAD.includes(table)) {
+      const del = await fetch(`${SUPA_URL}/rest/v1/${table}?id=gte.0`, { method: 'DELETE', headers });
+      if (!del.ok) {
+        const body = await del.text();
+        return res.status(500).json({ error: `Could not clear the old list: ${body}` });
+      }
+    }
+
     // Activity Report: give every row a stable key so overlapping exports
     // (e.g. month-by-month, or the same file twice) never create duplicates.
     let dedupe = false, duplicates = 0;
@@ -204,7 +236,7 @@ module.exports = async function handler(req, res) {
       }
       inserted += batch.length;
     }
-    return res.status(200).json({ ok: true, inserted, duplicates, skipped });
+    return res.status(200).json({ ok: true, inserted, duplicates: duplicates + contactDupes, skipped });
   }
 
   return res.status(400).json({ error: `Unknown action: ${action}` });

@@ -1547,3 +1547,6 @@ tbody tr:hover { background: var(--blue-50) !important; }
 .hm-st-warm { color: #c2410c; background: #fff7ed; }
 .hm-sum-sep { color: var(--s300); font-weight: 600; }
 .hm-sum-warm { color: #ea580c; }
+.hw-due { display: inline-block; font-size: 10.5px; font-weight: 700; border-radius: 999px; padding: 1px 7px; }
+.hw-due-over { color: #b91c1c; background: #fee2e2; }
+.hw-due-week { color: #b45309; background: #fef3c7; }

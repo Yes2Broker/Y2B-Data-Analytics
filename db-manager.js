@@ -96,6 +96,22 @@ const DB_TABLES = {
       'Activity Details': 'Buy: Flat, 3 BHK (Hot), Description: client will probably convert on 30th june',
       'Locations': 'Motera', 'User': 'Prateek Malhotra', 'Created Date': '19/11/2026 04:29:54 PM'
     }
+  },
+
+  // Team-maintained Hot & Warm client list. Each upload REPLACES the whole list.
+  hot_warm_clients: {
+    label: 'Hot & Warm Clients',
+    icon: 'flame',
+    color: 'amber',
+    replaceOnUpload: true,
+    columns: ['Employee','Type','Customer','Contact','Project','Expected closure','Remarks','Status','Added','Booked / not interested on'],
+    required: ['Employee','Type','Customer','Contact'],
+    sampleRow: {
+      'Employee': 'Pavan Gelotar', 'Type': 'Hot', 'Customer': 'Rekha Manek', 'Contact': '9876543210',
+      'Project': 'Diamond Villas', 'Expected closure': '2026-12-13',
+      'Remarks': 'Will visit on Sunday with husband', 'Status': 'Active',
+      'Added': '2026-11-25', 'Booked / not interested on': ''
+    }
   }
 };
 
@@ -603,6 +619,15 @@ function dbShowPreview(headers, rows) {
   if (missingReq.length)  errors.push(`Missing required columns: ${missingReq.join(', ')}`);
   if (missingOpt.length)  warnings.push(`Optional columns not in file (will be blank): ${missingOpt.join(', ')}`);
 
+  if (dbCurrentTable === 'hot_warm_clients') {
+    hwNormaliseDates(rows);
+    const odd = hwOddValues(rows);
+    if (odd.status.length) warnings.push(`Status not recognised (will be treated as <b>Active</b>): ${odd.status.map(escapeHtmlDb).join(', ')}`);
+    if (odd.type.length)   warnings.push(`Type is not Hot or Warm: ${odd.type.map(escapeHtmlDb).join(', ')} — these rows will be shown as Warm.`);
+    if (odd.dupContacts)   warnings.push(`${odd.dupContacts} contact number(s) appear more than once — only the most recently added row is kept.`);
+  }
+  if (t.replaceOnUpload) warnings.push(`<b>This upload replaces the whole current list</b> (${rows.length} rows). Clients not in this file will be removed from the dashboard.`);
+
   // Activity Report: the CRM can silently drop date ranges from long exports —
   // show what this file really covers so missing periods are caught before upload.
   if (dbCurrentTable === 'hot_leads' && typeof getActivityCoverage === 'function') {
@@ -736,7 +761,8 @@ async function dbInsert() {
 
       const r = await fetch(DB_API, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'insert', password: dbGetPassword(), table: dbCurrentTable, rows: batch })
+        body: JSON.stringify({ action: 'insert', password: dbGetPassword(), table: dbCurrentTable, rows: batch,
+          replace: !!DB_TABLES[dbCurrentTable].replaceOnUpload && i === 0 })   // full list: clear old rows once
       });
       const d = await r.json();
       if (d.ok) {
@@ -762,11 +788,25 @@ async function dbInsert() {
     }
 
     progressFill.style.width  = '100%';
-    const extra = [dupes ? `${dupes.toLocaleString()} already uploaded (skipped)` : '',
+    const isHW = dbCurrentTable === 'hot_warm_clients';
+    const extra = [dupes ? (isHW ? `${dupes.toLocaleString()} repeated contact number(s) — kept the latest` : `${dupes.toLocaleString()} already uploaded (skipped)`) : '',
                    skipped ? `${skipped.toLocaleString()} without mobile (skipped)` : ''].filter(Boolean).join(', ');
-    progressLabel.textContent = `Done! ${added.toLocaleString()} new rows inserted${extra ? ' — ' + extra : ''}.`;
-    setTimeout(() => { progressWrap.style.display = 'none'; }, 5000);
-    dbShowToast(`✓ ${added.toLocaleString()} new rows in ${DB_TABLES[dbCurrentTable].label}${extra ? ' · ' + extra : ''}`, 'success');
+    progressLabel.textContent = isHW
+      ? `Done! The Hot & Warm list now has ${added.toLocaleString()} clients${extra ? ' — ' + extra : ''}.`
+      : `Done! ${added.toLocaleString()} new rows inserted${extra ? ' — ' + extra : ''}.`;
+    let hwWarn = '';
+    if (isHW) {
+      const odd = hwOddValues(dbParsedRows);
+      if (odd.status.length) hwWarn = `⚠ Status not recognised, treated as Active: ${odd.status.join(', ')}. Use Active, Won / Booked, or Lost / Not interested.`;
+      try { if (typeof hwCache !== 'undefined') { hwCache = await sbFetchAll('hot_warm_clients', '*', ''); invalidate(); } } catch (_) {}
+    }
+    if (hwWarn) {
+      progressLabel.textContent += ' ' + hwWarn;          // stays on screen (not auto-hidden)
+      dbShowToast(hwWarn, 'error');
+    } else {
+      setTimeout(() => { progressWrap.style.display = 'none'; }, 5000);
+      dbShowToast(isHW ? `✓ Hot & Warm list replaced — ${added.toLocaleString()} clients` : `✓ ${added.toLocaleString()} new rows in ${DB_TABLES[dbCurrentTable].label}${extra ? ' · ' + extra : ''}`, 'success');
+    }
     dbFetchCount(dbCurrentTable);
     dbClearFile();
   } catch (e) {
@@ -839,3 +879,24 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   });
 });
+
+// ── HOT & WARM CLIENTS (ePanel export) helpers ────────────────
+function escapeHtmlDb(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+const HW_STATUS_KNOWN=['active','won','booked','lost','not interested'];
+// Statuses / types the dashboard doesn't recognise, and repeated contact numbers
+function hwOddValues(rows){
+  const st=new Set(),ty=new Set(),seen=new Set();let dup=0;
+  rows.forEach(r=>{
+    const s=String(r['Status']||'').trim();if(s&&!HW_STATUS_KNOWN.includes(s.toLowerCase()))st.add(s);
+    const t=String(r['Type']||'').trim();if(!['hot','warm'].includes(t.toLowerCase()))ty.add(t||'(blank)');
+    const c=String(r['Contact']||'').replace(/\D/g,'').slice(-10);if(c){if(seen.has(c))dup++;seen.add(c);}
+  });
+  return{status:[...st],type:[...ty],dupContacts:dup};
+}
+// Excel stores dates as day numbers (46369 = 13 Dec 2026); turn them into YYYY-MM-DD
+function hwNormaliseDates(rows){
+  ['Expected closure','Added','Booked / not interested on'].forEach(k=>rows.forEach(r=>{
+    const v=String(r[k]??'').trim();
+    if(/^\d{5}(\.\d+)?$/.test(v)){const d=new Date(Date.UTC(1899,11,30)+Math.floor(+v)*86400000);r[k]=d.toISOString().slice(0,10);}
+  }));
+}

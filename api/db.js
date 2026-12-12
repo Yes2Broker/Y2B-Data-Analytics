@@ -13,6 +13,7 @@ const ALLOWED = {
   site_visit:       ['GET'],
   convertion:       ['GET'],
   hot_leads:        ['GET'],
+  hot_warm_clients: ['GET'],
   companies:        ['GET', 'POST', 'PATCH', 'DELETE'],
   company_projects: ['GET', 'POST', 'DELETE'],
   visit_source_config: ['GET', 'POST', 'DELETE'],

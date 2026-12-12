@@ -24,7 +24,8 @@ const Y2B_ID    = 'y2b';
 let masterCache    = [];
 let visitsCache    = [];
 let convertedCache = [];
-let hotCache       = [];   // hot_leads table (CRM Activity Report)
+let hotCache       = [];   // hot_leads table (CRM Activity Report) — no longer used on Home
+let hwCache        = [];   // hot_warm_clients table (ePanel Hot & Warm export) — source of Hot/Warm
 let companies      = [];
 let visitSourceConfig = {};   // normName(user) -> 'site_visit' | 'master_data' (overrides)
 let activeCompany  = Y2B_ID;
@@ -679,6 +680,7 @@ async function loadAll(){
     const showProg=()=>updateLoadText(`Loading… ${prog.leads.toLocaleString()} leads · ${prog.visits.toLocaleString()} visits · ${prog.activity.toLocaleString()} activity rows`);
     showProg();
     const soft=(p,label,fallback)=>p.catch(e=>{console.error(label+' load failed:',e);showToast(`Could not load ${label}: ${e.message}`,'error');return fallback;});
+    const hwP=soft(sbFetchAll('hot_warm_clients','*',''),'Hot & Warm clients',[]);
     const [mRows,vRows,cRows,hRows]=await Promise.all([
       sbFetchAll('master_data','*','',n=>{prog.leads=n;showProg();}),
       soft(sbFetchAll('site_visit','*','',n=>{prog.visits=n;showProg();}),'Site Visits',[]),
@@ -689,6 +691,7 @@ async function loadAll(){
     visitsCache=vRows.map(normaliseVisitRow);
     convertedCache=cRows.map(normaliseRow);
     hotCache=hRows;
+    hwCache=await hwP;
     companies     =await loadCompanies();
     visitSourceConfig = await loadVisitSourceConfig();
     allProjects =[...new Set(masterCache.map(r=>r['Project Name']).filter(Boolean))].sort();
@@ -712,7 +715,7 @@ async function loadAll(){
   }catch(err){showError(err.message);console.error(err);}
   finally{document.getElementById('refreshBtn')?.classList.remove('refreshing');}
 }
-async function loadData(){_properNouns=null;masterCache=[];visitsCache=[];convertedCache=[];hotCache=[];companies=[];invalidate();invalidateMobileIndex();await loadAll();}
+async function loadData(){_properNouns=null;hwCache=[];masterCache=[];visitsCache=[];convertedCache=[];hotCache=[];companies=[];invalidate();invalidateMobileIndex();await loadAll();}
 function updateLoadText(m){const el=document.querySelector('.load-text');if(el)el.textContent=m;}
 
 // ── COMPANY CRUD ──────────────────────────────────────────────
@@ -1603,6 +1606,65 @@ function drillHotLeads(which){
   showDrill(`${title} (${list.length})`,rows,['Client','Hot / Warm','Mobile','Requirement','Location','Marked By','Marked On','Days in Status','Note','Status']);
 }
 
+// ── HOT & WARM CLIENTS (uploaded ePanel export = the only source) ─
+// Not linked to master_data or the Activity Report. Each upload replaces the list.
+// Status (case-insensitive): Active = open · Won/Booked = booked ·
+// Lost/Not interested = not interested · anything else = treated as open.
+function hwState(raw){
+  const s=String(raw||'').trim().toLowerCase();
+  if(s==='won'||s==='booked')return'booked';
+  if(s==='lost'||s==='not interested')return'lost';
+  return'open';
+}
+function getHWClients(){
+  const ownerSet=fOwners.size?new Set([...fOwners].map(normName)):null;
+  const today=new Date();today.setHours(0,0,0,0);
+  return hwCache.map(r=>{
+    const type=String(r['Type']||'').trim().toLowerCase()==='hot'?'Hot':'Warm';
+    const closure=parseDate(r['Expected closure']);
+    const daysLeft=closure?Math.round((closure-today)/86400000):null;
+    return{
+      employee:normaliseValue(r['Employee'])||'—', type,
+      customer:normaliseValue(r['Customer'])||'—', contact:String(r['Contact']||'').trim(),
+      project:normaliseValue(r['Project'])||'', remarks:String(r['Remarks']||'').trim(),   // shown exactly as written
+      statusRaw:String(r['Status']||'').trim(), state:hwState(r['Status']),
+      closure:r['Expected closure']||'', closureDate:closure, daysLeft,
+      added:r['Added']||'', closedOn:r['Booked / not interested on']||''
+    };
+  }).filter(c=>{
+    if(!ownerSet)return true;
+    // owner filter uses first names ("Pavan"); the list has full names ("Pavan Gelotar")
+    const full=normName(c.employee),first=normName(c.employee.split(' ')[0]);
+    return ownerSet.has(full)||ownerSet.has(first);
+  }).sort((a,b)=>(a.type===b.type?0:a.type==='Hot'?-1:1)
+    ||((a.closureDate||Infinity)-(b.closureDate||Infinity))
+    ||a.customer.localeCompare(b.customer));
+}
+function hwCounts(){
+  const all=getHWClients(),open=all.filter(c=>c.state==='open');
+  return{all,open,hot:open.filter(c=>c.type==='Hot').length,warm:open.filter(c=>c.type==='Warm').length,
+    booked:all.filter(c=>c.state==='booked').length,lost:all.filter(c=>c.state==='lost').length};
+}
+function hwDueTag(c){
+  if(c.daysLeft==null)return'';
+  if(c.daysLeft<0)return'<span class="hw-due hw-due-over">Overdue</span>';
+  if(c.daysLeft<=7)return'<span class="hw-due hw-due-week">This week</span>';
+  return'';
+}
+// which: 'open' | 'Hot' | 'Warm' | 'booked' | 'lost' | 'all'
+function drillHW(which){
+  const all=getHWClients();
+  const list=which==='all'?all:which==='Hot'||which==='Warm'?all.filter(c=>c.state==='open'&&c.type===which):all.filter(c=>c.state===which);
+  const stLbl={open:'Active',booked:'Booked',lost:'Not interested'};
+  const rows=list.map(c=>[escHtml(c.employee),badge(c.type),escHtml(c.customer),`<span class="mono">${escHtml(c.contact||'—')}</span>`,escHtml(c.project||'—'),
+    c.closure?`<span class="mono">${fmtDate(c.closure)}</span> ${c.state==='open'?hwDueTag(c):''}`:'—',
+    `<span class="note-cell" style="white-space:pre-line">${escHtml(c.remarks||'—')}</span>`,
+    escHtml(c.statusRaw||stLbl[c.state]),c.added?`<span class="mono">${fmtDate(c.added)}</span>`:'—',c.closedOn?`<span class="mono">${fmtDate(c.closedOn)}</span>`:'—']);
+  const titles={open:'Hot & Warm Clients — Active',Hot:'Hot Clients',Warm:'Warm Clients',booked:'Booked',lost:'Not Interested',all:'Hot & Warm Clients — All'};
+  showDrill(`${titles[which]||'Hot & Warm Clients'} (${list.length})`,rows,
+    ['Employee','Type','Customer','Contact','Project','Expected closure','Remarks','Status','Added','Booked / not interested on']);
+}
+
 // ── HOME (default landing page) ───────────────────────────────
 // A calm, at-a-glance page: lifecycle funnel, hot leads, and the employee
 // performance table. Uses the exact same numbers as Lead Lifecycle and
@@ -1633,37 +1695,20 @@ function renderHome(){
     </button>`;
   }).join('');
 
-  // 2 — Hot leads: from the hot_leads table when uploaded, else master_data "Hot" status
-  const useHotTable=hotCache.length>0;
-  let hotOpen=[],hotClosed=0,hotList='';
-  if(useHotTable){
-    const hl=getHotLeads();
-    hotOpen=hl.filter(h=>!h.closed);hotClosed=hl.length-hotOpen.length;
-    hotList=hotOpen.slice(0,8).map(h=>`<div class="hm-hot-row hm-hot-rich">
+  // 2 — Hot & Warm clients: only from the uploaded Hot & Warm list
+  const hwc=hwCounts(),hot=hwc.open,nHot=hwc.hot,nWarm=hwc.warm;
+  let hotList=hwc.open.slice(0,8).map(c=>`<div class="hm-hot-row hm-hot-rich">
       <div class="hm-hot-main">
-        <div class="hm-hot-name">${escHtml(h.name)} <span class="hm-st hm-st-${h.status.toLowerCase()}">${h.status}</span></div>
-        <div class="hm-hot-sub">${escHtml([h.requirement,h.location].filter(x=>x&&x!=='—').join(' · ')||'—')}</div>
-        ${h.note?`<div class="hm-hot-note">${h.noteSource==='call'?`<span class="hm-note-tag">Last call${h.noteDate?' · '+fmtDate(h.noteDate):''}</span> `:''}${escHtml(h.note)}</div>`:''}
+        <div class="hm-hot-name">${escHtml(c.customer)} <span class="hm-st hm-st-${c.type.toLowerCase()}">${c.type}</span></div>
+        <div class="hm-hot-sub">${escHtml(c.project||'—')}</div>
+        ${c.remarks?`<div class="hm-hot-note" style="white-space:pre-line">${escHtml(c.remarks)}</div>`:''}
       </div>
-      <div class="hm-hot-side"><div class="hm-hot-owner">${escHtml(h.by)}</div>${h.days!=null?`<div class="hm-hot-age">${h.days===0?'Today':h.days===1?'1 day':h.days+' days'}</div>`:''}</div>
+      <div class="hm-hot-side"><div class="hm-hot-owner">${escHtml(c.employee)}</div>${c.closure?`<div class="hm-hot-age">Close by ${fmtDate(c.closure)}</div>${hwDueTag(c)}`:''}</div>
     </div>`).join('');
-  }else{
-    hotOpen=getFiltered().filter(r=>HOT_STATUSES.includes(r['Status Name']))
-      .map(r=>({...r,status:r['Status Name']}))
-      .sort((a,b)=>HOT_STATUSES.indexOf(a.status)-HOT_STATUSES.indexOf(b.status)||(parseDate(b['Created Date'])||0)-(parseDate(a['Created Date'])||0));
-    hotList=hotOpen.slice(0,8).map(r=>{
-      const name=`${r['FirstName']||''} ${r['LastName']||''}`.trim()||'—';
-      return`<div class="hm-hot-row">
-        <div class="hm-hot-main"><div class="hm-hot-name">${escHtml(name)} <span class="hm-st hm-st-${r.status.toLowerCase()}">${r.status}</span></div><div class="hm-hot-sub">${escHtml(r['Project Name']||'No project')}</div></div>
-        <div class="hm-hot-owner">${escHtml(r['Owner Name']||'—')}</div>
-      </div>`;
-    }).join('');
-  }
-  hotList=hotList||`<div class="hm-empty">No hot or warm leads for this selection</div>`;
-  const hot=hotOpen;
-  const nHot=hotOpen.filter(h=>h.status==='Hot').length,nWarm=hotOpen.length-nHot;
-  const hotDrillAll=useHotTable?`drillHotLeads('open')`:`drillByStatus('Hot')`;
-  const hotFoot=useHotTable?`<div class="hm-hot-foot"><span><b>${nHot.toLocaleString()}</b> hot · <b>${nWarm.toLocaleString()}</b> warm</span><button class="hm-link" onclick="drillHotLeads('closed')"><b>${hotClosed.toLocaleString()}</b> closed</button></div>${activityCoverageWarning()}`:'';
+  hotList=hotList||`<div class="hm-empty">${hwCache.length?'No active hot or warm clients for this selection':'No Hot &amp; Warm list uploaded yet — upload it in Admin → Database'}</div>`;
+  const hotDrillAll=`drillHW('open')`;
+  const hotFoot=`<div class="hm-hot-foot"><span><b>${nHot.toLocaleString()}</b> hot · <b>${nWarm.toLocaleString()}</b> warm</span>
+      <span><button class="hm-link" onclick="drillHW('booked')"><b>${hwc.booked.toLocaleString()}</b> booked</button> · <button class="hm-link" onclick="drillHW('lost')"><b>${hwc.lost.toLocaleString()}</b> not interested</button></span></div>`;
 
   // 3 — Employee performance
   const d=getFiltered();
@@ -1694,7 +1739,7 @@ function renderHome(){
     <div class="hm-summary">
       <div class="hm-sum"><div class="hm-sum-lbl">Leads in</div><div class="hm-sum-val">${n(total)}</div></div>
       <div class="hm-sum"><div class="hm-sum-lbl">Site visits</div><div class="hm-sum-val">${n(stages.find(s=>s.id==='lc-visited')?.val)}</div></div>
-      <div class="hm-sum hm-sum-hot" onclick="${hotDrillAll}"><div class="hm-sum-lbl">Hot / Warm leads</div><div class="hm-sum-val">${n(nHot)}<span class="hm-sum-sep"> / </span><span class="hm-sum-warm">${n(nWarm)}</span></div></div>
+      <div class="hm-sum hm-sum-hot" onclick="${hotDrillAll}"><div class="hm-sum-lbl">Hot / Warm clients</div><div class="hm-sum-val">${n(nHot)}<span class="hm-sum-sep"> / </span><span class="hm-sum-warm">${n(nWarm)}</span></div></div>
       <div class="hm-sum hm-sum-win"><div class="hm-sum-lbl">Closures</div><div class="hm-sum-val">${n(converted)}</div><div class="hm-sum-note">${overall}% of leads</div></div>
     </div>
 
@@ -1704,7 +1749,7 @@ function renderHome(){
         <div class="hm-stages">${stageRows}</div>
       </div>
       <div class="hm-card">
-        <div class="hm-card-head"><h3>Hot &amp; Warm Leads <span class="hm-count">${n(hot.length)}</span></h3>${hot.length?`<button class="hm-link" onclick="${hotDrillAll}">View all</button>`:''}</div>
+        <div class="hm-card-head"><h3>Hot &amp; Warm Clients <span class="hm-count">${n(hot.length)}</span></h3>${hot.length?`<button class="hm-link" onclick="${hotDrillAll}">View all</button>`:''}</div>
         <div class="hm-hot">${hotList}</div>${hotFoot}
       </div>
     </div>
@@ -2477,8 +2522,9 @@ function getLifecycleData(){
   const visited      =m.visitsDone;                                       // total visit events
   const uniqueClients=new Set(getFilteredVisits().map(v=>v.mobile).filter(Boolean)).size;  // distinct people who visited
   const revisited    =m.revisits;                                         // distinct clients who visited 2+ times
-  const warm         =d.filter(r=>r['Status Name']==='Warm').length;
-  const hot          =d.filter(r=>r['Status Name']==='Hot').length;
+  const hwc          =hwCounts();                                          // uploaded Hot & Warm list (active clients)
+  const warm         =hwc.warm;
+  const hot          =hwc.hot;
   const converted    =m.converted;
   const visitRate    =m.visitRate;
   const uniqueRate   =visited?Math.round(uniqueClients/visited*100):0;         // unique clients as % of all visits
@@ -2494,8 +2540,8 @@ function getLifecycleData(){
     {id:'lc-visited',icon:'map-pin',label:'Site Visits',val:visited,color:'#059669',desc:`${visited.toLocaleString()} total visits — ${visitRate}% of calls turned into a visit`,pct:visitRate,drillFn:'drillLC("visited")'},
     {id:'lc-unique',icon:'user-check',label:'Unique Clients',val:uniqueClients,color:'#0284c7',desc:`${uniqueClients.toLocaleString()} different people out of ${visited.toLocaleString()} visits (${uniqueRate}%)`,pct:uniqueRate,drillFn:'drillLC("uniqueClients")'},
     {id:'lc-revisit',icon:'refresh-cw',label:'Revisit',val:revisited,color:'#f59e0b',desc:`${revisited.toLocaleString()} clients came back again — ${revisitRate}% of unique clients`,pct:revisitRate,drillFn:'drillLC("revisit")'},
-    {id:'lc-warm',icon:'thermometer',label:'Warm Cases',val:warm,color:'#f97316',desc:'Showing genuine interest',pct:total?Math.round(warm/total*100):0,drillFn:'drillLC("warm")'},
-    {id:'lc-hot',icon:'flame',label:'Hot Cases',val:hot,color:'#dc2626',desc:'Ready to close',pct:total?Math.round(hot/total*100):0,drillFn:'drillLC("hot")'},
+    {id:'lc-warm',icon:'thermometer',label:'Warm Cases',val:warm,color:'#f97316',desc:'Active Warm clients (Hot & Warm list)',pct:total?Math.round(warm/total*100):0,drillFn:'drillLC("warm")'},
+    {id:'lc-hot',icon:'flame',label:'Hot Cases',val:hot,color:'#dc2626',desc:'Active Hot clients (Hot & Warm list)',pct:total?Math.round(hot/total*100):0,drillFn:'drillLC("hot")'},
     {id:'lc-closed',icon:'check-circle',label:'Closure',val:converted,color:'#10b981',desc:`Closure rate: ${closureRate}% of visits`,pct:closureRate,drillFn:'drillLC("closed")'},
   ];
 
@@ -2599,8 +2645,8 @@ function drillLC(type){
     case 'all':     rows=d;title='All Leads Received';break;
     case 'active':  rows=d.filter(r=>r['Status Name']!=='Inactive');title='Active Leads';break;
     case 'called':  rows=d.filter(r=>callCount(r)>0);title='Leads with Calls Made';break;
-    case 'warm':    rows=d.filter(r=>r['Status Name']==='Warm');title='Warm Cases';break;
-    case 'hot':     rows=d.filter(r=>r['Status Name']==='Hot');title='Hot Cases';break;
+    case 'warm':    drillHW('Warm');return;
+    case 'hot':     drillHW('Hot');return;
   }
   showDrill(title+` (${rows.length})`,rows.map(leadRow),LEAD_H);
 }

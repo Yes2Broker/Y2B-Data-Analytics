@@ -558,7 +558,48 @@ function getFilteredConverted(){
 //   yes2broker (Y2B) → site_visit ;  custom company → master_data
 // Returns a normalised list: {mobile, owner, by, date, location, project, name, _raw}
 function visitSourceFor(user){
-  return visitSourceConfig[normName(user)] || (activeCompany===Y2B_ID ? 'site_visit' : 'master_data');
+  const k=normName(user);
+  // settings saved under a short name ("Pavan") still apply to the merged full name
+  const saved=visitSourceConfig[k]||(ownerShortNames[k]||[]).map(a=>visitSourceConfig[a]).find(Boolean);
+  return saved || (activeCompany===Y2B_ID ? 'site_visit' : 'master_data');
+}
+
+// ── EMPLOYEE NAME MERGING ─────────────────────────────────────
+// Master data has first names ("Pavan"); Site Visits, Conversions and the Hot &
+// Warm list have full names ("Pavan Gelotar"). A one-word name is shown as the
+// full name when exactly ONE full name in the data starts with it. If two full
+// names share that first name it is left alone (never guessed). Data in the
+// database is not changed.
+let ownerAlias={};        // "Pavan" -> "Pavan Gelotar"
+let ownerShortNames={};   // "Pavan Gelotar" -> ["Pavan"]
+function buildOwnerAliases(){
+  const names=new Set();
+  const add=v=>{const n=normaliseValue(v);if(n)names.add(normName(n));};
+  masterCache.forEach(r=>add(r['Owner Name']));
+  visitsCache.forEach(r=>add(r['Visit Done By']));
+  convertedCache.forEach(r=>add(r['Owner Name']));
+  hwCache.forEach(r=>add(r['Employee']));
+  const fullByFirst={};
+  names.forEach(n=>{const parts=n.split(' ');if(parts.length>1)(fullByFirst[parts[0].toLowerCase()]=fullByFirst[parts[0].toLowerCase()]||new Set()).add(n);});
+  ownerAlias={};ownerShortNames={};
+  names.forEach(n=>{
+    if(n.includes(' '))return;
+    const fulls=fullByFirst[n.toLowerCase()];
+    if(fulls&&fulls.size===1){const full=[...fulls][0];ownerAlias[n]=full;(ownerShortNames[full]=ownerShortNames[full]||[]).push(n);}
+    else if(fulls&&fulls.size>1)console.warn(`Owner "${n}" matches several full names, left unmerged:`,[...fulls]);
+  });
+}
+function canonOwner(v){
+  const n=normaliseValue(v);if(!n)return v;
+  const k=normName(n);return ownerAlias[k]||k;
+}
+function applyOwnerAliases(){
+  buildOwnerAliases();
+  masterCache.forEach(r=>{if(r['Owner Name'])r['Owner Name']=canonOwner(r['Owner Name']);});
+  convertedCache.forEach(r=>{if(r['Owner Name'])r['Owner Name']=canonOwner(r['Owner Name']);});
+  visitsCache.forEach(r=>{if(r['Visit Done By'])r['Visit Done By']=canonOwner(r['Visit Done By']);});
+  hwCache.forEach(r=>{if(r['Employee'])r['Employee']=canonOwner(r['Employee']);});
+  if(fOwners.size)fOwners=new Set([...fOwners].map(canonOwner));   // owners kept in the URL
 }
 function getCompanyVisits(){
   const isY2B=activeCompany===Y2B_ID;
@@ -689,6 +730,7 @@ async function loadAll(){
     visitsCache=vRows.map(normaliseVisitRow);
     convertedCache=cRows.map(normaliseRow);
     hwCache=await hwP;
+    applyOwnerAliases();                     // "Pavan" (master data) -> "Pavan Gelotar" (other files)
     companies     =await loadCompanies();
     visitSourceConfig = await loadVisitSourceConfig();
     allProjects =[...new Set(masterCache.map(r=>r['Project Name']).filter(Boolean))].sort();
@@ -1134,7 +1176,7 @@ function escHtml(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt
 function setBadge(id,n){const el=document.getElementById(id);if(el)el.textContent=`${Number(n).toLocaleString()} records`;}
 function pct(a,b){return b?Math.round(a/b*100)+'%':'0%';}
 // Rate as text: "—" when nothing to divide by; one decimal under 1% (0.4%), else whole %
-function fmtRate(a,b){if(!b)return'—';const v=a/b*100;if(v>0&&v<1){const t=v.toFixed(1);return(t==='1.0'?'1':t)+'%';}return Math.round(v)+'%';}
+function fmtRate(a,b){if(!b)return'—';const v=a/b*100;if(v>0&&v<1){const t=v.toFixed(1);return t==='0.0'?'<0.1%':(t==='1.0'?'1':t)+'%';}return Math.round(v)+'%';}
 function badge(s){
   const l=(s||'').toLowerCase();
   if(l==='site visit done')    return`<span class="badge b-green">${escHtml(s)}</span>`;
